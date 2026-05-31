@@ -1,0 +1,218 @@
+---
+# ============================================================
+# TASK: Check if given users exist on target hosts
+# Cross-Platform: macOS (dscl) | Linux / RedHat (getent)
+# FQCN modules | Fully Dynamic | Enterprise Grade
+# ============================================================
+
+# -------------------------------------------------------
+# STEP 1: Validate input
+# -------------------------------------------------------
+- name: "user_check | Validate — users_to_check must not be empty"
+  ansible.builtin.assert:
+    that:
+      - users_to_check | length > 0
+    fail_msg: >-
+      'users_to_check' is empty.
+      Pass users via inventory or -e '{"users_to_check": ["alice","bob"]}'
+    success_msg: "Input OK — checking {{ users_to_check | length }} user(s) on {{ inventory_hostname }}"
+
+# -------------------------------------------------------
+# STEP 2: Gather OS + timestamp facts
+# -------------------------------------------------------
+- name: "user_check | Gather OS and date facts"
+  ansible.builtin.setup:
+    filter:
+      - ansible_os_family
+      - ansible_date_time
+      - ansible_hostname
+
+# -------------------------------------------------------
+# STEP 3: Check users — Linux/RedHat via getent
+# -------------------------------------------------------
+- name: "user_check | [Linux/RedHat] Query each user via getent"
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ item }}"
+    fail_key: false
+  loop: "{{ users_to_check }}"
+  loop_control:
+    label: "{{ item }}"
+  register: __getent_results
+  when: ansible_facts['os_family'] != "Darwin"
+
+# -------------------------------------------------------
+# STEP 3: Check users — macOS via dscl
+# -------------------------------------------------------
+- name: "user_check | [macOS] Query each user via dscl"
+  ansible.builtin.command:
+    cmd: "dscl . -read /Users/{{ item }}"
+  loop: "{{ users_to_check }}"
+  loop_control:
+    label: "{{ item }}"
+  register: __dscl_results
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['os_family'] == "Darwin"
+
+# -------------------------------------------------------
+# STEP 4: Build flat user result list
+# -------------------------------------------------------
+- name: "user_check | [Linux/RedHat] Build user result list"
+  ansible.builtin.set_fact:
+    __user_results: >-
+      {{
+        __user_results | default([]) + [{
+          'user'   : item.item,
+          'status' : 'EXISTS'  if (item.ansible_facts.getent_passwd is defined and item.ansible_facts.getent_passwd | length > 0) else 'MISSING',
+          'uid'    : item.ansible_facts.getent_passwd[item.item][1] if (item.ansible_facts.getent_passwd is defined and item.ansible_facts.getent_passwd | length > 0) else '-',
+          'home'   : item.ansible_facts.getent_passwd[item.item][4] if (item.ansible_facts.getent_passwd is defined and item.ansible_facts.getent_passwd | length > 0) else '-',
+          'shell'  : item.ansible_facts.getent_passwd[item.item][5] if (item.ansible_facts.getent_passwd is defined and item.ansible_facts.getent_passwd | length > 0) else '-'
+        }]
+      }}
+  loop: "{{ __getent_results.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: ansible_facts['os_family'] != "Darwin"
+
+- name: "user_check | [macOS] Build user result list"
+  ansible.builtin.set_fact:
+    __user_results: >-
+      {{
+        __user_results | default([]) + [{
+          'user'   : item.item,
+          'status' : 'EXISTS' if item.rc == 0 else 'MISSING',
+          'uid'    : '-',
+          'home'   : '/Users/' + item.item if item.rc == 0 else '-',
+          'shell'  : '-'
+        }]
+      }}
+  loop: "{{ __dscl_results.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: ansible_facts['os_family'] == "Darwin"
+
+# -------------------------------------------------------
+# STEP 5: Build clean structured report
+# -------------------------------------------------------
+- name: "user_check | Assemble structured report"
+  ansible.builtin.set_fact:
+    __final_report:
+      report_info:
+        generated_at: "{{ ansible_facts['date_time']['date'] }} {{ ansible_facts['date_time']['time'] }}"
+        host: "{{ inventory_hostname }}"
+        os_family: "{{ ansible_facts['os_family'] }}"
+      summary:
+        total_checked: "{{ __user_results | length }}"
+        total_existing: "{{ __user_results | selectattr('status', 'equalto', 'EXISTS')  | list | length }}"
+        total_missing:  "{{ __user_results | selectattr('status', 'equalto', 'MISSING') | list | length }}"
+      existing_users: >-
+        {{ __user_results | selectattr('status', 'equalto', 'EXISTS')
+                          | map('dict2items')
+                          | map('selectattr', 'key', 'ne', 'status')
+                          | map('items2dict')
+                          | list }}
+      missing_users: >-
+        {{ __user_results | selectattr('status', 'equalto', 'MISSING')
+                          | map(attribute='user') | list }}
+
+# -------------------------------------------------------
+# STEP 6: Print summary to terminal
+# -------------------------------------------------------
+- name: "user_check | Print report summary"
+  ansible.builtin.debug:
+    msg:
+      - "============================================"
+      - " HOST      : {{ __final_report.report_info.host }}"
+      - " OS        : {{ __final_report.report_info.os_family }}"
+      - " TIMESTAMP : {{ __final_report.report_info.generated_at }}"
+      - "--------------------------------------------"
+      - " TOTAL     : {{ __final_report.summary.total_checked }}"
+      - " EXISTS    : {{ __final_report.summary.total_existing }}"
+      - " MISSING   : {{ __final_report.summary.total_missing }}"
+      - "--------------------------------------------"
+      - " EXISTING  : {{ __final_report.existing_users | map(attribute='user') | list }}"
+      - " MISSING   : {{ __final_report.missing_users }}"
+      - "============================================"
+
+# -------------------------------------------------------
+# STEP 7: Save report to results/ folder
+# -------------------------------------------------------
+- name: "user_check | Ensure results directory exists"
+  ansible.builtin.file:
+    path: "{{ playbook_dir }}/results"
+    state: directory
+    mode: "0755"
+  delegate_to: localhost
+
+- name: "user_check | Set report filename timestamp"
+  ansible.builtin.set_fact:
+    __report_file: >-
+      {{ playbook_dir }}/results/{{
+         inventory_hostname }}_user_check_{{
+         ansible_facts['date_time']['date'] }}_{{
+         ansible_facts['date_time']['hour'] }}{{
+         ansible_facts['date_time']['minute'] }}{{
+         ansible_facts['date_time']['second'] }}.json
+
+- name: "user_check | Save structured report to JSON file"
+  ansible.builtin.copy:
+    dest: "{{ __report_file }}"
+    content: "{{ __final_report | to_nice_json }}"
+    mode: "0644"
+  delegate_to: localhost
+
+- name: "user_check | Report saved at"
+  ansible.builtin.debug:
+    msg: "Report saved → {{ __report_file | basename }}"
+
+# -------------------------------------------------------
+# STEP 8: Retention — keep only latest N reports
+# -------------------------------------------------------
+- name: "user_check | Find all existing reports for this host"
+  ansible.builtin.find:
+    paths: "{{ playbook_dir }}/results"
+    patterns: "{{ inventory_hostname }}_user_check_*.json"
+    age_stamp: mtime
+  delegate_to: localhost
+  register: __all_reports
+
+- name: "user_check | Delete oldest reports beyond keep count"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: >-
+    {{
+      __all_reports.files
+      | sort(attribute='mtime')
+      | map(attribute='path')
+      | list
+      | difference(
+          __all_reports.files
+          | sort(attribute='mtime')
+          | map(attribute='path')
+          | list
+          | reverse
+          | list
+          | unique
+          | batch(report_keep_count | int)
+          | first
+          | default([])
+        )
+    }}
+  loop_control:
+    label: "{{ item | basename }}"
+  delegate_to: localhost
+  when: report_keep_count | int > 0
+
+# -------------------------------------------------------
+# STEP 9: Fail if missing users and fail_on_missing=true
+# -------------------------------------------------------
+- name: "user_check | Fail if users missing and fail_on_missing=true"
+  ansible.builtin.fail:
+    msg: >-
+      Missing users on {{ inventory_hostname }}: {{ __final_report.missing_users }}
+      Set 'fail_on_missing: false' to suppress.
+  when:
+    - fail_on_missing | bool
+    - __final_report.missing_users | length > 0

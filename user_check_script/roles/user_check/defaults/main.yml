@@ -1,0 +1,25 @@
+---
+# ============================================================
+# USER CHECK ROLE — ALL DEFAULT VARIABLES
+# Override any of these via:
+#   - group_vars / host_vars
+#   - -e 'var=value' at command line
+# ============================================================
+
+# --- Users to check on target hosts ---
+users_to_check:
+  - root
+  - abhishek
+  - ghost_user
+  - daemon
+
+# --- Fail the play if any user is missing ---
+fail_on_missing: false
+
+# --- Retention by COUNT: keep only latest N reports per host ---
+# Set 0 to keep all reports
+report_keep_count: 3
+
+# --- Retention by AGE: delete reports older than X days ---
+# Set 0 to disable age-based cleanup
+report_retention_days: 0

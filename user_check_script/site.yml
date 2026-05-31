@@ -1,0 +1,7 @@
+---
+- name: "Enterprise User Check | Verify users exist on target hosts"
+  hosts: all
+  gather_facts: false        # no facts needed — getent does the job
+
+  roles:
+    - role: user_check
